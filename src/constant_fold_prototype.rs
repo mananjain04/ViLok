@@ -1,17 +1,38 @@
 //! Isolated, safe-Rust deterministic checked-program constant-folding prototype (#425).
 //! Zero external dependencies, zero unsafe, no I/O, no changes to the live interpreter.
 //!
-//! Conservatively folds pure arithmetic and boolean expressions using checked exact
-//! `i128` / `bool` semantics while preserving evaluation order, catchable errors in
-//! `Try` blocks, short-circuit behavior, and observable execution step budgets.
+//! Conservatively folds pure arithmetic and boolean expressions using ViLok's exact
+//! `Decimal` (`vilok::decimal::Decimal`) and `bool` semantics while preserving evaluation
+//! order, catchable errors in `Try` blocks, short-circuit behavior, checked step budgets,
+//! and bounded fold depth/node limits.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
+use vilok::decimal::{Decimal, DecimalError};
+
+pub const DEFAULT_MAX_FOLD_DEPTH: usize = 64;
+pub const DEFAULT_MAX_FOLD_NODES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+}
+
+impl Default for FoldLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: DEFAULT_MAX_FOLD_DEPTH,
+            max_nodes: DEFAULT_MAX_FOLD_NODES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstVal {
-    Int(i128),
+    Number(Decimal),
     Bool(bool),
 }
 
@@ -49,7 +70,7 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    /// Catchable error boundary: any division-by-zero inside is handled by `fallback`.
+    /// Catchable error boundary: any division-by-zero or overflow inside is handled by `fallback`.
     Try {
         body: Box<Expr>,
         fallback: Box<Expr>,
@@ -57,9 +78,16 @@ pub enum Expr {
 }
 
 impl Expr {
-    pub fn int(n: i128) -> Self {
+    pub fn int(n: i64) -> Self {
         Self::Const {
-            value: ConstVal::Int(n),
+            value: ConstVal::Number(Decimal::from(n)),
+            steps: 1,
+        }
+    }
+
+    pub fn decimal(d: Decimal) -> Self {
+        Self::Const {
+            value: ConstVal::Number(d),
             steps: 1,
         }
     }
@@ -91,17 +119,52 @@ impl Expr {
     }
 }
 
-/// Conservatively fold constant subexpressions without changing observable semantics or budget.
+/// Conservatively fold constant subexpressions using default depth/node limits.
 pub fn fold_expr(expr: &Expr) -> Expr {
+    fold_expr_with_limits(expr, FoldLimits::default()).0
+}
+
+/// Conservatively fold constant subexpressions without exceeding `limits`.
+///
+/// Returns `(folded_expr, truncated)`. When depth or node budget is reached,
+/// the remaining subtree is returned unchanged so semantics stay exact.
+pub fn fold_expr_with_limits(expr: &Expr, limits: FoldLimits) -> (Expr, bool) {
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let folded = fold_inner(expr, 0, limits, &mut visited, &mut truncated);
+    (folded, truncated)
+}
+
+fn fold_inner(
+    expr: &Expr,
+    depth: usize,
+    limits: FoldLimits,
+    visited: &mut usize,
+    truncated: &mut bool,
+) -> Expr {
+    if depth >= limits.max_depth || *visited >= limits.max_nodes {
+        *truncated = true;
+        return expr.clone();
+    }
+    *visited += 1;
+
     match expr {
         Expr::Const { .. } | Expr::Local(_) => expr.clone(),
         Expr::Try { body, fallback } => Expr::Try {
-            body: Box::new(fold_expr(body)),
-            fallback: Box::new(fold_expr(fallback)),
+            body: Box::new(fold_inner(body, depth + 1, limits, visited, truncated)),
+            fallback: Box::new(fold_inner(fallback, depth + 1, limits, visited, truncated)),
         },
         Expr::Binary { op, left, right } => {
-            let l = fold_expr(left);
-            let r = fold_expr(right);
+            let truncated_before = *truncated;
+            let l = fold_inner(left, depth + 1, limits, visited, truncated);
+            let r = fold_inner(right, depth + 1, limits, visited, truncated);
+            if *truncated && !truncated_before {
+                return Expr::Binary {
+                    op: *op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                };
+            }
             match (&l, &r) {
                 (
                     Expr::Const {
@@ -117,23 +180,22 @@ pub fn fold_expr(expr: &Expr) -> Expr {
                     // constants, keeping the exact runtime step cost.
                     let step_cost = match (*op, *lv) {
                         (BinOp::And, ConstVal::Bool(false)) | (BinOp::Or, ConstVal::Bool(true)) => {
-                            ls.saturating_add(1)
+                            ls.checked_add(1)
                         }
-                        _ => ls.saturating_add(*rs).saturating_add(1),
+                        _ => ls.checked_add(*rs).and_then(|sum| sum.checked_add(1)),
                     };
-                    if let Ok(folded) = eval_bin_op(*op, *lv, *rv) {
-                        Expr::Const {
+                    match (step_cost, eval_bin_op(*op, *lv, *rv)) {
+                        (Some(steps), Ok(folded)) => Expr::Const {
                             value: folded,
-                            steps: step_cost,
-                        }
-                    } else {
-                        // Overflow, division by zero, or type mismatch: leave unfolded so
-                        // runtime error semantics and catchable Try behavior stay exact.
-                        Expr::Binary {
+                            steps,
+                        },
+                        // Step-cost overflow, arithmetic overflow, division by zero, or type
+                        // mismatch: leave unfolded so runtime error/budget semantics stay exact.
+                        _ => Expr::Binary {
                             op: *op,
                             left: Box::new(l),
                             right: Box::new(r),
-                        }
+                        },
                     }
                 }
                 _ => Expr::Binary {
@@ -212,30 +274,32 @@ fn eval_inner(
     }
 }
 
+fn map_decimal_error(err: DecimalError) -> FoldError {
+    match err {
+        DecimalError::DivisionByZero | DecimalError::RemainderByZero => FoldError::DivisionByZero,
+        _ => FoldError::Overflow,
+    }
+}
+
 fn eval_bin_op(op: BinOp, left: ConstVal, right: ConstVal) -> Result<ConstVal, FoldError> {
     match (op, left, right) {
-        (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a
+        (BinOp::Add, ConstVal::Number(a), ConstVal::Number(b)) => a
             .checked_add(b)
-            .map(ConstVal::Int)
-            .ok_or(FoldError::Overflow),
-        (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a
+            .map(ConstVal::Number)
+            .map_err(map_decimal_error),
+        (BinOp::Sub, ConstVal::Number(a), ConstVal::Number(b)) => a
             .checked_sub(b)
-            .map(ConstVal::Int)
-            .ok_or(FoldError::Overflow),
-        (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a
+            .map(ConstVal::Number)
+            .map_err(map_decimal_error),
+        (BinOp::Mul, ConstVal::Number(a), ConstVal::Number(b)) => a
             .checked_mul(b)
-            .map(ConstVal::Int)
-            .ok_or(FoldError::Overflow),
-        (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) => {
-            if b == 0 {
-                Err(FoldError::DivisionByZero)
-            } else {
-                a.checked_div(b)
-                    .map(ConstVal::Int)
-                    .ok_or(FoldError::Overflow)
-            }
-        }
-        (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
+            .map(ConstVal::Number)
+            .map_err(map_decimal_error),
+        (BinOp::Div, ConstVal::Number(a), ConstVal::Number(b)) => a
+            .checked_div(b)
+            .map(ConstVal::Number)
+            .map_err(map_decimal_error),
+        (BinOp::Lt, ConstVal::Number(a), ConstVal::Number(b)) => Ok(ConstVal::Bool(a < b)),
         (BinOp::Eq, a, b) => Ok(ConstVal::Bool(a == b)),
         (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a && b)),
         (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a || b)),
