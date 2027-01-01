@@ -6,7 +6,8 @@ mod constant_fold_prototype;
 use std::collections::BTreeMap;
 
 use constant_fold_prototype::{
-    BinOp, ConstVal, Expr, FoldError, FoldLimits, eval_expr, fold_expr, fold_expr_with_limits,
+    BinOp, ConstVal, Expr, FoldError, FoldLimitError, FoldLimits, HARD_MAX_FOLD_DEPTH, eval_expr,
+    fold_expr, fold_expr_with_limits,
 };
 use vilok::decimal::Decimal;
 
@@ -156,25 +157,58 @@ fn fold_respects_depth_and_node_limits() {
         Expr::binary(BinOp::Add, Expr::int(1), Expr::int(2)),
         Expr::int(3),
     );
-    let (depth_folded, depth_truncated) = fold_expr_with_limits(
-        &deep,
-        FoldLimits {
-            max_depth: 2,
-            max_nodes: 100,
-        },
+    assert_eq!(
+        fold_expr_with_limits(
+            &deep,
+            FoldLimits {
+                max_depth: 2,
+                max_nodes: 100,
+            },
+        ),
+        Err(FoldLimitError::DepthExceeded)
     );
-    assert!(depth_truncated);
-    assert_eq!(depth_folded, deep);
 
-    let (node_folded, node_truncated) = fold_expr_with_limits(
-        &deep,
+    assert_eq!(
+        fold_expr_with_limits(
+            &deep,
+            FoldLimits {
+                max_depth: 64,
+                max_nodes: 2,
+            },
+        ),
+        Err(FoldLimitError::NodeLimitExceeded)
+    );
+
+    // Exact boundary: 5 nodes fits in max_nodes: 5 and folds cleanly.
+    assert_eq!(
+        fold_expr_with_limits(
+            &deep,
+            FoldLimits {
+                max_depth: 3,
+                max_nodes: 5,
+            },
+        ),
+        Ok(Expr::Const {
+            value: ConstVal::Number(Decimal::from(6)),
+            steps: 5,
+        })
+    );
+}
+
+#[test]
+fn hard_depth_ceiling_refuses_even_with_unbounded_caller_limits() {
+    let mut expr = Expr::int(1);
+    for _ in 0..HARD_MAX_FOLD_DEPTH {
+        expr = Expr::binary(BinOp::Add, expr, Expr::int(1));
+    }
+    let res = fold_expr_with_limits(
+        &expr,
         FoldLimits {
-            max_depth: 64,
-            max_nodes: 2,
+            max_depth: usize::MAX,
+            max_nodes: usize::MAX,
         },
     );
-    assert!(node_truncated);
-    assert_eq!(node_folded, deep);
+    assert_eq!(res, Err(FoldLimitError::DepthExceeded));
 }
 
 #[test]

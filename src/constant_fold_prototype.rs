@@ -14,6 +14,15 @@ use vilok::decimal::{Decimal, DecimalError};
 
 pub const DEFAULT_MAX_FOLD_DEPTH: usize = 64;
 pub const DEFAULT_MAX_FOLD_NODES: usize = 4_096;
+/// Hard ceilings enforced independently of caller-supplied `FoldLimits`.
+pub const HARD_MAX_FOLD_DEPTH: usize = 64;
+pub const HARD_MAX_FOLD_NODES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldLimitError {
+    DepthExceeded,
+    NodeLimitExceeded,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldLimits {
@@ -120,19 +129,25 @@ impl Expr {
 }
 
 /// Conservatively fold constant subexpressions using default depth/node limits.
+///
+/// Convenience wrapper that retains the original expression if folding hits a limit.
+/// Call [`fold_expr_with_limits`] directly for zero-copy typed refusal.
 pub fn fold_expr(expr: &Expr) -> Expr {
-    fold_expr_with_limits(expr, FoldLimits::default()).0
+    fold_expr_with_limits(expr, FoldLimits::default()).unwrap_or_else(|_| expr.clone())
 }
 
-/// Conservatively fold constant subexpressions without exceeding `limits`.
+/// Conservatively fold constant subexpressions without exceeding `limits` (clamped
+/// to [`HARD_MAX_FOLD_DEPTH`] and [`HARD_MAX_FOLD_NODES`]).
 ///
-/// Returns `(folded_expr, truncated)`. When depth or node budget is reached,
-/// the remaining subtree is returned unchanged so semantics stay exact.
-pub fn fold_expr_with_limits(expr: &Expr, limits: FoldLimits) -> (Expr, bool) {
+/// Returns `Err(FoldLimitError)` immediately on exhaustion without cloning the
+/// remaining expression so total work stays strictly bounded.
+pub fn fold_expr_with_limits(expr: &Expr, limits: FoldLimits) -> Result<Expr, FoldLimitError> {
+    let effective = FoldLimits {
+        max_depth: limits.max_depth.min(HARD_MAX_FOLD_DEPTH),
+        max_nodes: limits.max_nodes.min(HARD_MAX_FOLD_NODES),
+    };
     let mut visited = 0usize;
-    let mut truncated = false;
-    let folded = fold_inner(expr, 0, limits, &mut visited, &mut truncated);
-    (folded, truncated)
+    fold_inner(expr, 0, effective, &mut visited)
 }
 
 fn fold_inner(
@@ -140,31 +155,24 @@ fn fold_inner(
     depth: usize,
     limits: FoldLimits,
     visited: &mut usize,
-    truncated: &mut bool,
-) -> Expr {
-    if depth >= limits.max_depth || *visited >= limits.max_nodes {
-        *truncated = true;
-        return expr.clone();
+) -> Result<Expr, FoldLimitError> {
+    if depth >= limits.max_depth {
+        return Err(FoldLimitError::DepthExceeded);
+    }
+    if *visited >= limits.max_nodes {
+        return Err(FoldLimitError::NodeLimitExceeded);
     }
     *visited += 1;
 
     match expr {
-        Expr::Const { .. } | Expr::Local(_) => expr.clone(),
-        Expr::Try { body, fallback } => Expr::Try {
-            body: Box::new(fold_inner(body, depth + 1, limits, visited, truncated)),
-            fallback: Box::new(fold_inner(fallback, depth + 1, limits, visited, truncated)),
-        },
+        Expr::Const { .. } | Expr::Local(_) => Ok(expr.clone()),
+        Expr::Try { body, fallback } => Ok(Expr::Try {
+            body: Box::new(fold_inner(body, depth + 1, limits, visited)?),
+            fallback: Box::new(fold_inner(fallback, depth + 1, limits, visited)?),
+        }),
         Expr::Binary { op, left, right } => {
-            let truncated_before = *truncated;
-            let l = fold_inner(left, depth + 1, limits, visited, truncated);
-            let r = fold_inner(right, depth + 1, limits, visited, truncated);
-            if *truncated && !truncated_before {
-                return Expr::Binary {
-                    op: *op,
-                    left: Box::new(l),
-                    right: Box::new(r),
-                };
-            }
+            let l = fold_inner(left, depth + 1, limits, visited)?;
+            let r = fold_inner(right, depth + 1, limits, visited)?;
             match (&l, &r) {
                 (
                     Expr::Const {
@@ -185,24 +193,24 @@ fn fold_inner(
                         _ => ls.checked_add(*rs).and_then(|sum| sum.checked_add(1)),
                     };
                     match (step_cost, eval_bin_op(*op, *lv, *rv)) {
-                        (Some(steps), Ok(folded)) => Expr::Const {
+                        (Some(steps), Ok(folded)) => Ok(Expr::Const {
                             value: folded,
                             steps,
-                        },
+                        }),
                         // Step-cost overflow, arithmetic overflow, division by zero, or type
                         // mismatch: leave unfolded so runtime error/budget semantics stay exact.
-                        _ => Expr::Binary {
+                        _ => Ok(Expr::Binary {
                             op: *op,
                             left: Box::new(l),
                             right: Box::new(r),
-                        },
+                        }),
                     }
                 }
-                _ => Expr::Binary {
+                _ => Ok(Expr::Binary {
                     op: *op,
                     left: Box::new(l),
                     right: Box::new(r),
-                },
+                }),
             }
         }
     }
