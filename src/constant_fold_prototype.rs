@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use vilok::decimal::{Decimal, DecimalError};
@@ -130,10 +131,14 @@ impl Expr {
 
 /// Conservatively fold constant subexpressions using default depth/node limits.
 ///
-/// Convenience wrapper that retains the original expression if folding hits a limit.
-/// Call [`fold_expr_with_limits`] directly for zero-copy typed refusal.
-pub fn fold_expr(expr: &Expr) -> Expr {
-    fold_expr_with_limits(expr, FoldLimits::default()).unwrap_or_else(|_| expr.clone())
+/// Convenience wrapper that borrows the original expression without cloning if
+/// folding hits a limit. Call [`fold_expr_with_limits`] directly to inspect
+/// the typed [`FoldLimitError`].
+pub fn fold_expr(expr: &Expr) -> Cow<'_, Expr> {
+    match fold_expr_with_limits(expr, FoldLimits::default()) {
+        Ok(folded) => Cow::Owned(folded),
+        Err(_) => Cow::Borrowed(expr),
+    }
 }
 
 /// Conservatively fold constant subexpressions without exceeding `limits` (clamped

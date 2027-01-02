@@ -3,6 +3,7 @@
 #[path = "../src/constant_fold_prototype.rs"]
 mod constant_fold_prototype;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use constant_fold_prototype::{
@@ -31,8 +32,8 @@ fn folds_pure_arithmetic_and_preserves_step_budget() {
     );
     let folded = fold_expr(&expr);
     assert_eq!(
-        folded,
-        Expr::Const {
+        folded.as_ref(),
+        &Expr::Const {
             value: ConstVal::Number(Decimal::from(45)),
             steps: 5,
         }
@@ -51,8 +52,8 @@ fn fractional_division_and_rounding_match_vilok_decimal() {
     // Exact fraction: 1 / 2 == 0.5 (never truncated to 0).
     let half = Expr::binary(BinOp::Div, Expr::int(1), Expr::int(2));
     assert_eq!(
-        fold_expr(&half),
-        Expr::Const {
+        fold_expr(&half).as_ref(),
+        &Expr::Const {
             value: ConstVal::Number(dec("0.5")),
             steps: 3,
         }
@@ -62,8 +63,8 @@ fn fractional_division_and_rounding_match_vilok_decimal() {
     // Repeating decimal rounded to DIVISION_SCALE (10 places), ties away from zero.
     let one_third = Expr::binary(BinOp::Div, Expr::int(1), Expr::int(3));
     assert_eq!(
-        fold_expr(&one_third),
-        Expr::Const {
+        fold_expr(&one_third).as_ref(),
+        &Expr::Const {
             value: ConstVal::Number(dec("0.3333333333")),
             steps: 3,
         }
@@ -72,8 +73,8 @@ fn fractional_division_and_rounding_match_vilok_decimal() {
 
     let two_thirds = Expr::binary(BinOp::Div, Expr::int(2), Expr::int(3));
     assert_eq!(
-        fold_expr(&two_thirds),
-        Expr::Const {
+        fold_expr(&two_thirds).as_ref(),
+        &Expr::Const {
             value: ConstVal::Number(dec("0.6666666667")),
             steps: 3,
         }
@@ -87,8 +88,8 @@ fn fractional_division_and_rounding_match_vilok_decimal() {
         Expr::decimal(dec("0.2")),
     );
     assert_eq!(
-        fold_expr(&price),
-        Expr::Const {
+        fold_expr(&price).as_ref(),
+        &Expr::Const {
             value: ConstVal::Number(dec("0.3")),
             steps: 3,
         }
@@ -107,7 +108,7 @@ fn mixed_constant_and_dynamic_expression_is_equivalent() {
     locals.insert("x".to_string(), ConstVal::Number(Decimal::from(11)));
 
     let folded = fold_expr(&expr);
-    assert!(matches!(folded, Expr::Binary { .. }));
+    assert!(matches!(folded.as_ref(), Expr::Binary { .. }));
     assert_equivalent(&expr, &locals, 100);
     assert_eq!(
         eval_expr(&folded, &locals, 100).0,
@@ -123,7 +124,7 @@ fn overflow_and_division_by_zero_inside_try_remain_unfolded() {
         Expr::int(99),
     );
     let folded_div = fold_expr(&div_zero);
-    assert_eq!(folded_div, div_zero);
+    assert_eq!(folded_div.as_ref(), &div_zero);
     assert_eq!(
         eval_expr(&folded_div, &locals, 100).0,
         Ok(ConstVal::Number(Decimal::from(99)))
@@ -132,7 +133,7 @@ fn overflow_and_division_by_zero_inside_try_remain_unfolded() {
 
     let overflow = Expr::binary(BinOp::Add, Expr::int(i64::MAX), Expr::int(1));
     let folded_ov = fold_expr(&overflow);
-    assert_eq!(folded_ov, overflow);
+    assert_eq!(folded_ov.as_ref(), &overflow);
     assert_eq!(
         eval_expr(&folded_ov, &locals, 100).0,
         Err(FoldError::Overflow)
@@ -147,7 +148,7 @@ fn step_cost_overflow_leaves_expression_unfolded() {
         steps: u64::MAX,
     };
     let expr = Expr::binary(BinOp::Add, huge, Expr::int(2));
-    assert_eq!(fold_expr(&expr), expr);
+    assert_eq!(fold_expr(&expr).as_ref(), &expr);
 }
 
 #[test]
@@ -209,6 +210,7 @@ fn hard_depth_ceiling_refuses_even_with_unbounded_caller_limits() {
         },
     );
     assert_eq!(res, Err(FoldLimitError::DepthExceeded));
+    assert!(matches!(fold_expr(&expr), Cow::Borrowed(_)));
 }
 
 #[test]
@@ -258,7 +260,7 @@ fn sub_lt_eq_and_underflow_are_handled_exactly() {
     );
 
     let underflow = Expr::binary(BinOp::Sub, Expr::int(i64::MIN), Expr::int(1));
-    assert_eq!(fold_expr(&underflow), underflow);
+    assert_eq!(fold_expr(&underflow).as_ref(), &underflow);
     assert_eq!(
         eval_expr(&underflow, &locals, 100).0,
         Err(FoldError::Overflow)
